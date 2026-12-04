@@ -1965,6 +1965,7 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 	/* sampled before complete_all() lets dcp_poweron() clear it */
 	bool poweron_hpd = READ_ONCE(dcp->typec_poweron_hpd);
 	unsigned int action;
+	bool held;
 
 	/* DCP issues hotplug_gated callbacks after SetPowerState() calls on
 	 * devices with display (macbooks, imacs). This must not result in
@@ -2000,6 +2001,10 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		schedule_work(&dcp->vblank_wq);
 		return;
 	}
+	/* An HDMI display going into standby, see dcp_hdmi_unplug_hold() */
+	if (!(*connected) && dcp_hdmi_unplug_hold(dcp))
+		return;
+	held = *connected && dcp_hdmi_unplug_reconnected(dcp);
 	if (dcp_is_typec_output(dcp) && *connected && dcp->nr_modes)
 		complete_all(&dcp->typec_iomfb_hpd_ready);
 
@@ -2033,6 +2038,14 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		dcp->swap_watchdog_retrains = 0;
 		action |= DCP_HOTPLUG_NOTIFY;
 	}
+	/*
+	 * The CRTC came on while an unplug was held, so its modeset found no
+	 * display. The connector stayed connected: retrain it now.
+	 */
+	if (held && !READ_ONCE(dcp->hdmi_crtc_off) &&
+	    !READ_ONCE(dcp->mode_state.valid) &&
+	    !READ_ONCE(dcp->mode_state.changing))
+		action |= DCP_HOTPLUG_NOTIFY;
 	dcp_handle_hotplug_actions(dcp, action);
 }
 

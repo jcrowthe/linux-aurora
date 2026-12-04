@@ -1318,6 +1318,80 @@ static void dcp_external_report_disconnected(struct apple_dcp *dcp)
 	dcp_handle_hotplug_actions(dcp, action);
 }
 
+/*
+ * Some HDMI displays drop HPD for a moment as they go into standby: a Dell
+ * U2718Q holds it low for 500 ms, about 7 s after its signal goes away.
+ * The DCP firmware reports that as an unplug and the return as a new
+ * display. With the CRTC already off, the compositor re-pairs its CRTCs on
+ * the unplug and lights the display again on the replug; the display then
+ * loses its signal again, and goes through the same standby, for as long as
+ * the desktop is idle.
+ *
+ * So while the HDMI CRTC is off, an unplug waits: if HPD is high again
+ * after DCP_HDMI_UNPLUG_HOLD_MS the display never left, and the connector
+ * stays connected. amdgpu does the same for HDMI (hdmi_hpd_debounce_delay_ms).
+ * A display that is unplugged is reported that much later.
+ */
+#define DCP_HDMI_UNPLUG_HOLD_MS	1500
+
+/* From the hotplug callback, for an unplug. True if it now waits. */
+bool dcp_hdmi_unplug_hold(struct apple_dcp *dcp)
+{
+	struct apple_connector *connector = dcp->connector;
+
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (!dcp->hdmi_hpd || dcp_is_typec_output(dcp) ||
+	    !READ_ONCE(dcp->hdmi_crtc_off) || !connector ||
+	    !READ_ONCE(connector->connected))
+		return false;
+	if (!dcp->hdmi_unplug_held)
+		dev_info(dcp->dev, "HDMI unplug with the CRTC off, holding it %d ms\n",
+			 DCP_HDMI_UNPLUG_HOLD_MS);
+	dcp->hdmi_unplug_held = true;
+	dcp_mode_invalidate(&dcp->mode_state);
+	schedule_work(&dcp->vblank_wq);
+	mod_delayed_work(system_freezable_wq, &dcp->hdmi_unplug_wq,
+			 msecs_to_jiffies(DCP_HDMI_UNPLUG_HOLD_MS));
+	return true;
+}
+
+/* From the hotplug callback, for a plug. True if it ends a held unplug. */
+bool dcp_hdmi_unplug_reconnected(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->iomfb.lock);
+	if (!dcp->hdmi_unplug_held)
+		return false;
+	dcp->hdmi_unplug_held = false;
+	cancel_delayed_work(&dcp->hdmi_unplug_wq);
+	dev_info(dcp->dev, "HDMI display back, unplug dropped\n");
+	return true;
+}
+
+static void dcp_hdmi_unplug_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work),
+					     struct apple_dcp, hdmi_unplug_wq);
+	struct apple_connector *connector;
+	unsigned int action;
+	int level;
+
+	level = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	guard(mutex)(&dcp->iomfb.lock);
+	/* HPD is back: the firmware's plug callback ends the hold. */
+	if (!dcp->hdmi_unplug_held || level > 0)
+		return;
+	dcp->hdmi_unplug_held = false;
+	dev_info(dcp->dev, "HDMI HPD still low after %d ms, reporting the unplug\n",
+		 DCP_HDMI_UNPLUG_HOLD_MS);
+	connector = dcp->connector;
+	WRITE_ONCE(dcp->ext_backlight, false);
+	dcp_firmware_metadata_hotplug(dcp, false);
+	apple_connector_edid_set_live(connector, false);
+	action = dcp_mode_hotplug(&dcp->mode_state, false,
+				  connector ? &connector->connected : NULL);
+	dcp_handle_hotplug_actions(dcp, action);
+}
+
 static void dcp_external_publish_generation(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp->external_lock);
@@ -2830,6 +2904,8 @@ void dcp_poweron(struct platform_device *pdev)
 		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
 
+		WRITE_ONCE(dcp->hdmi_crtc_off, false);
+
 		if (connected)
 			dcp_dptx_connect(dcp, 0);
 	}
@@ -2954,6 +3030,10 @@ void dcp_poweroff(struct platform_device *pdev)
 	 * display, so DPMS off never sticks. Cable removal is reported through
 	 * the Type-C mux.
 	 */
+	/* Before the firmware can report the unplug of the powered-off link. */
+	if (dcp->hdmi_hpd && !dcp_is_typec_output(dcp))
+		WRITE_ONCE(dcp->hdmi_crtc_off, true);
+
 	if (dcp_is_typec_output(dcp)) {
 		reinit_completion(&dcp->typec_iomfb_hpd_ready);
 		if (READ_ONCE(dcp->typec_cable_connected))
@@ -3587,6 +3667,7 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	cancel_delayed_work_sync(&dcp->external_stop_retry_wq);
 	disable_delayed_work_sync(&dcp->hdmi_settle_wq);
 	disable_delayed_work_sync(&dcp->hdmi_recheck_wq);
+	disable_delayed_work_sync(&dcp->hdmi_unplug_wq);
 	dcp_hdmi_disable(dcp);
 }
 
@@ -3600,6 +3681,10 @@ VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 	enable_delayed_work(&dcp->announce_wq);
 	enable_delayed_work(&dcp->hdmi_settle_wq);
 	enable_delayed_work(&dcp->hdmi_recheck_wq);
+	enable_delayed_work(&dcp->hdmi_unplug_wq);
+	/* A held unplug whose check was cancelled is checked now. */
+	if (READ_ONCE(dcp->hdmi_unplug_held))
+		mod_delayed_work(system_freezable_wq, &dcp->hdmi_unplug_wq, 0);
 	dcp_hdmi_enable(dcp);
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		dcp->typec_work_enabled = true;
@@ -4381,6 +4466,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&dcp->typec_relink_wq, dcp_typec_relink_work);
 	spin_lock_init(&dcp->relink_lock);
 	INIT_DELAYED_WORK(&dcp->announce_wq, dcp_announce_work);
+	INIT_DELAYED_WORK(&dcp->hdmi_unplug_wq, dcp_hdmi_unplug_work);
 	INIT_DELAYED_WORK(&dcp->bl_fallback_wq, dcp_work_backlight_fallback);
 	/* System sleep and shutdown cancel these even if no bind succeeded. */
 	INIT_WORK(&dcp->vblank_wq, dcp_delayed_vblank);
@@ -4393,6 +4479,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	disable_delayed_work(&dcp->placeholder_edid_wq);
 	disable_delayed_work(&dcp->typec_relink_wq);
 	disable_delayed_work(&dcp->announce_wq);
+	disable_delayed_work(&dcp->hdmi_unplug_wq);
 	dcp->announce.stopped = true;
 	/*
 	 * A native external pipe's bind enables these; firmware callbacks may

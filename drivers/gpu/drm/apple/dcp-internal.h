@@ -593,6 +593,11 @@ struct apple_dcp {
 	struct apple_connector *fixed_connector;
 	struct apple_connector *typec_connector;
 	int hdmi_hpd_irq;
+	/* The fixed HDMI output's CRTC is off; see dcp_hdmi_unplug_hold(). */
+	bool hdmi_crtc_off;
+	/* An unplug reported with that CRTC off waits; iomfb.lock. */
+	bool hdmi_unplug_held;
+	struct delayed_work hdmi_unplug_wq;
 
 	/* H17P policy shared by backlight, commit, and reply workers. */
 	struct {
@@ -684,6 +689,8 @@ void iomfb_queue_crc_h17p(struct apple_dcp *dcp, u32 swap_id);
 
 void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);
 void dcp_handle_hotplug_actions(struct apple_dcp *dcp, unsigned int action);
+bool dcp_hdmi_unplug_hold(struct apple_dcp *dcp);
+bool dcp_hdmi_unplug_reconnected(struct apple_dcp *dcp);
 bool dcp_external_hotplug(struct apple_dcp *dcp, bool connected);
 void dcp_announce_arm(struct apple_dcp *dcp);
 void dcp_announce_work(struct work_struct *work);
